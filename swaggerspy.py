@@ -1,7 +1,16 @@
 #!/usr/bin/env python3
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import quote
 import requests, sys, re
 from colorama import Fore, Style
+
+SWAGGERHUB_API_URL = (
+    "https://api.swaggerhub.com/specs"
+    "?sort=BEST_MATCH&order=DESC&query={}&page={}&limit=100"
+)
+SWAGGERHUB_PAGE_LIMIT = 100
+SWAGGERHUB_MAX_RESULTS = 10000
+REQUEST_TIMEOUT_SECONDS = 30
 
 regex_patterns = {
     'google_api'     : r'AIza[0-9A-Za-z-_]{35}',
@@ -67,7 +76,7 @@ def check_regex(data, regex_patterns):
 
 def process_url(url, regex_patterns):
     try:
-        response = requests.get(url)
+        response = requests.get(url, timeout=REQUEST_TIMEOUT_SECONDS)
         if response.status_code == 200:
             data = response.text
             matching_contents = []
@@ -80,11 +89,17 @@ def process_url(url, regex_patterns):
         print(f"Error processing URL {url}: {e}")
     return []
 
-def make_request(url, search_term, page):
+def make_request(url, search_term, page, session=None):
     headers = {"accept": "application/json"}
-    response = requests.get(url.format(search_term, page + 1), headers=headers)
-    json_data = response.json()
-    return json_data
+    client = session or requests
+    encoded_term = quote(search_term, safe="")
+    response = client.get(
+        url.format(encoded_term, page),
+        headers=headers,
+        timeout=REQUEST_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return response.json()
 
 def parse_data_api(json_api_data):
     url_list = []
@@ -99,28 +114,32 @@ def parse_data_api(json_api_data):
     return url_list
 
 def get_urls(search_term):
-    base_url = "https://app.swaggerhub.com/apiproxy/specs?sort=BEST_MATCH&order=DESC&query={}&page={}&limit=100"
-    session = requests.Session()
+    with requests.Session() as session:
+        try:
+            json_response = make_request(SWAGGERHUB_API_URL, search_term, 0, session=session)
+        except (requests.RequestException, ValueError) as e:
+            print(f"Error fetching SwaggerHub specs: {e}")
+            return []
 
-    response = session.get(base_url.format(search_term, 0), headers={"accept": "application/json"})
-    json_response = response.json()
-    total_apis = int(json_response.get("totalCount", 0))
-    pages_to_go_through = total_apis // 100
-    urls_to_go_through = parse_data_api(json_response)
+        total_apis = min(int(json_response.get("totalCount", 0)), SWAGGERHUB_MAX_RESULTS)
+        last_page = (total_apis - 1) // SWAGGERHUB_PAGE_LIMIT if total_apis > 0 else 0
+        urls_to_go_through = parse_data_api(json_response)
 
-    threads = []
-    with ThreadPoolExecutor(max_workers=25) as executor:
-        for page in range(1, pages_to_go_through + 1):
-            threads.append(executor.submit(make_request, base_url, search_term, page))
+        if last_page > 0:
+            with ThreadPoolExecutor(max_workers=25) as executor:
+                threads = [
+                    executor.submit(make_request, SWAGGERHUB_API_URL, search_term, page, session)
+                    for page in range(1, last_page + 1)
+                ]
+                for completed_task in as_completed(threads):
+                    try:
+                        json_data = completed_task.result()
+                    except (requests.RequestException, ValueError) as e:
+                        print(f"Error fetching SwaggerHub page: {e}")
+                        continue
+                    urls_to_go_through.extend(parse_data_api(json_data))
 
-    for completed_task in as_completed(threads):
-        json_data = completed_task.result()
-        urls = parse_data_api(json_data)
-        urls_to_go_through.extend(urls)
-
-    urls_to_go_through = list(filter(None, urls_to_go_through))
-
-    return urls_to_go_through
+    return list(filter(None, urls_to_go_through))
 
 def print_colored(text, color):
     print(f"{color}{text}{Style.RESET_ALL}")
